@@ -37,7 +37,7 @@
 import { spawn } from 'node:child_process'
 import { readdir, realpath, rm, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 
 /** Loader row name; matches the package name's last segment. */
 export const name = 'session-purge'
@@ -168,6 +168,179 @@ async function resolveSessionCwd(ctx, sessionId) {
     }
   }
   return undefined
+}
+
+/** Tools whose successful call names the file they produced. */
+const PRODUCING_TOOLS = new Set(['write', 'edit', 'str_replace_editor'])
+
+/** Slash-separated form of a native path, matching `workspaceChanges` spellings. */
+function toPosix(path) {
+  return path.split(sep).join('/')
+}
+
+/** Whether `path` is `root` or lies under it. */
+function isInside(root, path) {
+  const rel = relative(root, path)
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
+/** Directory of a recorded file path, resolved against the Session cwd. */
+function dirOf(recorded, cwd) {
+  const trimmed = typeof recorded === 'string' ? recorded.trim() : ''
+  if (trimmed.length === 0) return undefined
+  const absolute = isAbsolute(trimmed) ? trimmed : join(cwd, trimmed.replace(/\//g, sep))
+  return dirname(absolute)
+}
+
+/** Parse a `tool/call` argument payload without throwing. */
+function parseArgs(raw) {
+  if (typeof raw !== 'string' || raw.trim().length === 0) return undefined
+  try {
+    const value = JSON.parse(raw)
+    return typeof value === 'object' && value !== null ? value : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Collect the directories a Session wrote files into.
+ *
+ * Three sources, unioned because each covers a different case:
+ *   - `workspaceChanges.summary()` for a live Session, which is the recorder's
+ *     own normalized view (relative POSIX paths inside the cwd);
+ *   - `deliverables/presented` records, which survive the recorder;
+ *   - `tool/call` arguments for the file-writing tools, which are the only
+ *     durable trace on a cold Session after a restart.
+ *
+ * Every candidate is reduced to its directory, kept only when it is a real
+ * directory strictly inside the cwd — the cwd itself is not a "subdirectory",
+ * and paths outside it are the user's other projects, not this Session's work.
+ *
+ * @returns `{ seq, dir }` entries, plus the source that supplied each.
+ */
+async function collectFileHints(ctx, sessionId, cwd) {
+  const hints = []
+  const query = typeof ctx.get === 'function' ? ctx.get('sessionQuery') : undefined
+  let events = []
+  if (query && typeof query.readSession === 'function') {
+    try {
+      const snapshot = await query.readSession(sessionId)
+      events = Array.isArray(snapshot && snapshot.events) ? snapshot.events : []
+    } catch {
+      /* an unreadable log simply yields no hints */
+    }
+  }
+
+  const changes = typeof ctx.get === 'function' ? ctx.get('workspaceChanges') : undefined
+  const changesSeqs = []
+
+  for (const event of events) {
+    if (!event || typeof event.type !== 'string') continue
+    const seq = typeof event.seq === 'number' ? event.seq : 0
+    const data = event.data
+
+    if (event.type === 'workspace/changes') {
+      changesSeqs.push(seq)
+      if (changes && typeof changes.summary === 'function') {
+        try {
+          const summary = changes.summary(sessionId, seq)
+          for (const file of summary && Array.isArray(summary.files) ? summary.files : []) {
+            hints.push({ seq, dir: dirOf(file.path, cwd), source: 'changes' })
+          }
+        } catch {
+          /* a summary that is gone contributes nothing */
+        }
+      }
+      continue
+    }
+
+    if (event.type === 'deliverables/presented') {
+      for (const file of data && Array.isArray(data.files) ? data.files : []) {
+        hints.push({ seq, dir: dirOf(file.path, cwd), source: 'log' })
+      }
+      continue
+    }
+
+    if (event.type === 'tool/call' && PRODUCING_TOOLS.has(data && data.name)) {
+      const args = parseArgs(data.arguments)
+      const recorded = args ? (args.file_path ?? args.path) : undefined
+      hints.push({ seq, dir: dirOf(recorded, cwd), source: 'log' })
+    }
+  }
+
+  const seen = new Set()
+  const accepted = []
+  for (const hint of hints) {
+    if (typeof hint.dir !== 'string' || hint.dir.length === 0) continue
+    if (!isInside(cwd, hint.dir) || hint.dir === cwd) continue
+    if (seen.has(hint.dir)) continue
+    try {
+      if (!(await stat(hint.dir)).isDirectory()) continue
+    } catch {
+      continue
+    }
+    seen.add(hint.dir)
+    accepted.push(hint)
+  }
+  return accepted
+}
+
+/** Walk up from `path` until a directory exists, bounded by `stopAt`. */
+async function firstExistingDir(path, stopAt) {
+  let current = path
+  while (true) {
+    try {
+      if ((await stat(current)).isDirectory()) return current
+    } catch {
+      /* keep walking up */
+    }
+    if (current === stopAt) return undefined
+    const parent = dirname(current)
+    if (parent === current) return undefined
+    if (!isInside(stopAt, parent) && parent !== stopAt) return undefined
+    current = parent
+  }
+}
+
+/**
+ * Resolve the folder a Session's row should open.
+ *
+ * A Session that produced files opens the directory of its most recent
+ * production — the user's mental model is "where the thing I just made lives",
+ * not the workspace root. A Session that produced nothing opens its cwd, which
+ * is exactly the previous behaviour.
+ *
+ * @returns the target directory, where it came from, and the cwd it was
+ *   resolved against.
+ */
+async function resolveSessionTargetDir(ctx, sessionId) {
+  const cwd = await resolveSessionCwd(ctx, sessionId)
+  if (cwd === undefined) return undefined
+
+  let canonical = cwd
+  try {
+    canonical = await realpath(cwd)
+  } catch {
+    /* a cwd that no longer resolves still names a directory for display */
+  }
+
+  const hints = await collectFileHints(ctx, sessionId, canonical)
+  if (hints.length === 0) {
+    return { path: cwd, cwd, display: toPosix(relative(canonical, canonical)) || '.', source: 'cwd' }
+  }
+
+  hints.sort((left, right) => right.seq - left.seq)
+  const chosen = hints[0]
+  const existing = await firstExistingDir(chosen.dir, canonical)
+  const target = existing ?? cwd
+  const rel = relative(canonical, existing ?? canonical)
+  return {
+    path: target,
+    cwd,
+    display: rel.length > 0 ? toPosix(rel) : '.',
+    source: existing === undefined ? 'cwd' : chosen.source,
+  }
 }
 
 /** Hand one directory to the platform file manager; resolves once it launched. */
@@ -602,26 +775,46 @@ export function apply(ctx) {
             sendJson(res, 409, { ok: false, error: `会话 id 不合法: ${sessionId}` })
             return
           }
-          // The Session's working directory is the target: the file manager opens
-          // *inside* that folder, never at its parent.
-          const target = await resolveSessionCwd(ctx, sessionId)
-          if (target === undefined) {
+          // Target the folder the Session actually produced files in; a Session
+          // with no file activity still opens its cwd, as before.
+          const resolved = await resolveSessionTargetDir(ctx, sessionId)
+          if (resolved === undefined) {
             sendJson(res, 404, { ok: false, error: '该会话没有记录工作目录。' })
             return
           }
+          let target = resolved.path
           let info
           try {
             info = await stat(target)
           } catch {
-            sendJson(res, 404, { ok: false, error: `文件夹已不存在：${target}` })
-            return
+            info = undefined
+          }
+          if (info === undefined || !info.isDirectory()) {
+            // The produced folder is gone: fall back to the cwd, then to its
+            // nearest existing ancestor, so the row still opens something.
+            try {
+              const canonical = await realpath(resolved.cwd)
+              const fallback = (await firstExistingDir(resolved.cwd, canonical)) ?? resolved.cwd
+              target = fallback
+              info = await stat(target)
+            } catch {
+              sendJson(res, 404, { ok: false, error: `文件夹已不存在：${resolved.path}` })
+              return
+            }
           }
           if (!info.isDirectory()) {
             sendJson(res, 409, { ok: false, error: `不是文件夹：${target}` })
             return
           }
           await revealDirectory(target)
-          sendJson(res, 200, { ok: true, path: target, kind: 'workspace' })
+          sendJson(res, 200, {
+            ok: true,
+            path: target,
+            display: target === resolved.path ? resolved.display : '.',
+            kind: 'session-dir',
+            source: target === resolved.path ? resolved.source : 'cwd',
+            cwd: resolved.cwd,
+          })
           return
         }
         if (request.op === 'delete') {

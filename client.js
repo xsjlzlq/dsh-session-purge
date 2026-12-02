@@ -45,7 +45,9 @@
         'menu.delete': '删除会话',
         'menu.deleteHint': '日志与缓存永久删除',
         'menu.reveal': '打开文件夹',
-        'menu.revealHint': '进入该会话的工作目录',
+        'menu.revealHint': '进入该会话建文件的目录',
+        'menu.opened': '已打开：{p}',
+        'menu.openedRoot': '已打开工作目录',
         'menu.revealing': '正在打开…',
         'menu.cancel': '取消',
         'menu.confirmTitle': '确认删除该会话？',
@@ -71,7 +73,9 @@
         'menu.delete': 'Delete session',
         'menu.deleteHint': 'Logs and cache are removed for good',
         'menu.reveal': 'Open folder',
-        'menu.revealHint': "Open this session's working directory",
+        'menu.revealHint': 'Folder this session wrote to',
+        'menu.opened': 'Opened: {p}',
+        'menu.openedRoot': 'Opened working directory',
         'menu.revealing': 'Opening…',
         'menu.cancel': 'Cancel',
         'menu.confirmTitle': 'Delete this session?',
@@ -398,8 +402,20 @@
           setMenu(function (current) {
             return current ? merge(current, { phase: 'busy', action: 'reveal', message: '' }) : current;
           });
-          callApi({ op: 'reveal', sessionId: sessionId }).then(function () {
-            setMenu(null);
+          callApi({ op: 'reveal', sessionId: sessionId }).then(function (data) {
+            // Show which folder was picked before the menu closes, so a target
+            // one level too high or low is obvious without opening Explorer.
+            var display = data && typeof data.display === 'string' && data.display.length > 0 ? data.display : '.';
+            var label = display === '.'
+              ? t('menu.openedRoot', '已打开工作目录')
+              : t('menu.opened', '已打开：{p}').replace('{p}', display);
+            setMenu(function (current) {
+              return current ? merge(current, { phase: 'done', action: 'reveal', message: label, notice: '' }) : current;
+            });
+            dismissTimer.current = window.setTimeout(function () {
+              dismissTimer.current = null;
+              setMenu(null);
+            }, 1600);
           }).catch(function (error) {
             var message = error && error.message ? String(error.message) : String(error);
             setMenu(function (current) {
@@ -522,7 +538,7 @@
               }
             }, [
               h('span', { key: 'label' }, t('menu.reveal', 'Open folder')),
-              h('span', { key: 'hint', style: STYLES.hint }, t('menu.revealHint', 'working directory'))
+              h('span', { key: 'hint', style: STYLES.hint }, t('menu.revealHint', 'session folder'))
             ])
           ]);
         } else if (menu.phase === 'confirm') {
@@ -558,9 +574,11 @@
             menu.action === 'reveal' ? t('menu.revealing', 'Opening…') : t('menu.busy', 'Deleting…'));
         } else if (menu.phase === 'done') {
           var notice = menu.notice;
-          var label = notice === 'partial'
-            ? t('menu.partial', '已删除，但部分清理未完成')
-            : t('menu.done', 'Deleted');
+          var label = menu.action === 'reveal'
+            ? menu.message
+            : notice === 'partial'
+              ? t('menu.partial', '已删除，但部分清理未完成')
+              : t('menu.done', 'Deleted');
           body = h(Fragment, null, [
             h('div', {
               key: 'msg',
