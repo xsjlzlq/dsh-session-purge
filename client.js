@@ -47,6 +47,7 @@
         'menu.reveal': '打开文件夹',
         'menu.revealHint': '进入该会话建文件的目录',
         'menu.opened': '已打开：{p}',
+        'menu.openedCount': '已打开：{p}（{n} 个文件）',
         'menu.openedRoot': '已打开工作目录',
         'menu.revealing': '正在打开…',
         'menu.cancel': '取消',
@@ -75,6 +76,7 @@
         'menu.reveal': 'Open folder',
         'menu.revealHint': 'Folder this session wrote to',
         'menu.opened': 'Opened: {p}',
+        'menu.openedCount': 'Opened: {p} ({n} files)',
         'menu.openedRoot': 'Opened working directory',
         'menu.revealing': 'Opening…',
         'menu.cancel': 'Cancel',
@@ -406,9 +408,17 @@
             // Show which folder was picked before the menu closes, so a target
             // one level too high or low is obvious without opening Explorer.
             var display = data && typeof data.display === 'string' && data.display.length > 0 ? data.display : '.';
-            var label = display === '.'
-              ? t('menu.openedRoot', '已打开工作目录')
-              : t('menu.opened', '已打开：{p}').replace('{p}', display);
+            var files = data && typeof data.files === 'number' ? data.files : 0;
+            var label;
+            if (display === '.') {
+              label = t('menu.openedRoot', '已打开工作目录');
+            } else if (files > 0) {
+              label = t('menu.openedCount', '已打开：{p}（{n} 个文件）')
+                .replace('{p}', display)
+                .replace('{n}', String(files));
+            } else {
+              label = t('menu.opened', '已打开：{p}').replace('{p}', display);
+            }
             setMenu(function (current) {
               return current ? merge(current, { phase: 'done', action: 'reveal', message: label, notice: '' }) : current;
             });

@@ -35,6 +35,7 @@
  * @module @local/dsh-session-purge
  */
 import { spawn } from 'node:child_process'
+import { statSync } from 'node:fs'
 import { readdir, realpath, rm, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
@@ -184,12 +185,11 @@ function isInside(root, path) {
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
 }
 
-/** Directory of a recorded file path, resolved against the Session cwd. */
-function dirOf(recorded, cwd) {
+/** Absolute form of a recorded file path, or `undefined` when it is unusable. */
+function pathOf(recorded, cwd) {
   const trimmed = typeof recorded === 'string' ? recorded.trim() : ''
   if (trimmed.length === 0) return undefined
-  const absolute = isAbsolute(trimmed) ? trimmed : join(cwd, trimmed.replace(/\//g, sep))
-  return dirname(absolute)
+  return isAbsolute(trimmed) ? trimmed : join(cwd, trimmed.replace(/\//g, sep))
 }
 
 /** Parse a `tool/call` argument payload without throwing. */
@@ -204,7 +204,7 @@ function parseArgs(raw) {
 }
 
 /**
- * Collect the directories a Session wrote files into.
+ * Collect the file paths a Session produced, plus when the Session started.
  *
  * Three sources, unioned because each covers a different case:
  *   - `workspaceChanges.summary()` for a live Session, which is the recorder's
@@ -213,27 +213,29 @@ function parseArgs(raw) {
  *   - `tool/call` arguments for the file-writing tools, which are the only
  *     durable trace on a cold Session after a restart.
  *
- * Every candidate is reduced to its directory, kept only when it is a real
- * directory strictly inside the cwd — the cwd itself is not a "subdirectory",
- * and paths outside it are the user's other projects, not this Session's work.
+ * The paths are returned as recorded (absolute or cwd-relative); deciding which
+ * of them belongs to this Session's own directory happens in
+ * {@link pickSessionDir}, which needs the whole set to weigh them.
  *
- * @returns `{ seq, dir }` entries, plus the source that supplied each.
+ * @returns `{ paths, createdAt }` where `createdAt` is the Session start in ms.
  */
-async function collectFileHints(ctx, sessionId, cwd) {
-  const hints = []
+async function collectProducedPaths(ctx, sessionId, cwd) {
+  const paths = []
   const query = typeof ctx.get === 'function' ? ctx.get('sessionQuery') : undefined
   let events = []
+  let createdAt
   if (query && typeof query.readSession === 'function') {
     try {
       const snapshot = await query.readSession(sessionId)
       events = Array.isArray(snapshot && snapshot.events) ? snapshot.events : []
+      const started = snapshot && snapshot.session ? snapshot.session.createdAt : undefined
+      if (typeof started === 'number' && started > 0) createdAt = started
     } catch {
-      /* an unreadable log simply yields no hints */
+      /* an unreadable log simply yields no paths */
     }
   }
 
   const changes = typeof ctx.get === 'function' ? ctx.get('workspaceChanges') : undefined
-  const changesSeqs = []
 
   for (const event of events) {
     if (!event || typeof event.type !== 'string') continue
@@ -241,12 +243,12 @@ async function collectFileHints(ctx, sessionId, cwd) {
     const data = event.data
 
     if (event.type === 'workspace/changes') {
-      changesSeqs.push(seq)
       if (changes && typeof changes.summary === 'function') {
         try {
           const summary = changes.summary(sessionId, seq)
           for (const file of summary && Array.isArray(summary.files) ? summary.files : []) {
-            hints.push({ seq, dir: dirOf(file.path, cwd), source: 'changes' })
+            const path = pathOf(file.path, cwd)
+            if (path !== undefined) paths.push({ path, seq, source: 'changes' })
           }
         } catch {
           /* a summary that is gone contributes nothing */
@@ -257,7 +259,8 @@ async function collectFileHints(ctx, sessionId, cwd) {
 
     if (event.type === 'deliverables/presented') {
       for (const file of data && Array.isArray(data.files) ? data.files : []) {
-        hints.push({ seq, dir: dirOf(file.path, cwd), source: 'log' })
+        const path = pathOf(file.path, cwd)
+        if (path !== undefined) paths.push({ path, seq, source: 'log' })
       }
       continue
     }
@@ -265,25 +268,88 @@ async function collectFileHints(ctx, sessionId, cwd) {
     if (event.type === 'tool/call' && PRODUCING_TOOLS.has(data && data.name)) {
       const args = parseArgs(data.arguments)
       const recorded = args ? (args.file_path ?? args.path) : undefined
-      hints.push({ seq, dir: dirOf(recorded, cwd), source: 'log' })
+      const path = pathOf(recorded, cwd)
+      if (path !== undefined) paths.push({ path, seq, source: 'log' })
     }
   }
 
-  const seen = new Set()
-  const accepted = []
-  for (const hint of hints) {
-    if (typeof hint.dir !== 'string' || hint.dir.length === 0) continue
-    if (!isInside(cwd, hint.dir) || hint.dir === cwd) continue
-    if (seen.has(hint.dir)) continue
-    try {
-      if (!(await stat(hint.dir)).isDirectory()) continue
-    } catch {
-      continue
-    }
-    seen.add(hint.dir)
-    accepted.push(hint)
+  return { paths, createdAt }
+}
+
+/**
+ * Pick the directory this Session built and mostly works in.
+ *
+ * Counting beats recency here. A Session's last few edits are often a small
+ * touch-up somewhere else, so "most recent write" points at the wrong folder: in
+ * one measured Session 71 files went into `dsh-session-purge` and 3 into
+ * `tools`, yet recency chose `tools`. Weighting by how many files a Session put
+ * in each top-level directory follows ownership instead of chronology.
+ *
+ * Only the first path segment is bucketed: `wechat-decrypt/tools/x.py` belongs
+ * to the `wechat-decrypt` project root, not to its `tools` subdirectory.
+ */
+function pickSessionDir(paths, cwd, sessionStart) {
+  const buckets = new Map()
+  const comparePrefix = `${normalizeForCompare(cwd)}${sep}`
+  const compareCwd = normalizeForCompare(cwd)
+
+  for (const entry of paths) {
+    const normalized = normalizeForCompare(entry.path)
+    if (normalized === compareCwd) continue
+    if (!normalized.startsWith(comparePrefix)) continue
+    // Slice the ORIGINAL spelling so the resulting directory keeps its case.
+    const rel = entry.path.length > comparePrefix.length
+      ? entry.path.slice(comparePrefix.length)
+      : entry.path.slice(compareCwd.length + 1)
+    const segment = rel.split(sep)[0]
+    if (segment === undefined || segment.length === 0) continue
+
+    const dir = join(cwd, segment)
+    const bucket = buckets.get(dir) ?? { dir, count: 0, lastSeq: 0, sources: new Set() }
+    bucket.count += 1
+    bucket.lastSeq = Math.max(bucket.lastSeq, entry.seq)
+    bucket.sources.add(entry.source)
+    buckets.set(dir, bucket)
   }
-  return accepted
+
+  if (buckets.size === 0) return undefined
+
+  const ranked = [...buckets.values()].sort((left, right) =>
+    right.count - left.count || right.lastSeq - left.lastSeq)
+  const top = ranked[0]
+
+  // Among directories carrying at least half the top count, prefer one that did
+  // not exist when the Session started: that is the folder this Session created,
+  // which is what the user means by "the directory for this session".
+  if (typeof sessionStart === 'number' && sessionStart > 0) {
+    const threshold = top.count * 0.5
+    for (const candidate of ranked) {
+      if (candidate.count < threshold) break
+      if (createdDuringSession(candidate.dir, sessionStart)) {
+        return { ...candidate, createdDuringSession: true, ranked }
+      }
+    }
+  }
+
+  return { ...top, createdDuringSession: false, ranked }
+}
+
+/** Whether `dir` was created at or after `sessionStart` (with a small grace). */
+function createdDuringSession(dir, sessionStart) {
+  try {
+    const info = statSync(dir)
+    const born = info.birthtimeMs
+    if (typeof born !== 'number' || born <= 0) return false
+    return born >= sessionStart - 60_000
+  } catch {
+    return false
+  }
+}
+
+/** Path form used only for prefix comparisons; case-insensitive on Windows. */
+function normalizeForCompare(path) {
+  const trimmed = path.length > 1 && path.endsWith(sep) ? path.slice(0, -1) : path
+  return process.platform === 'win32' ? trimmed.toLowerCase() : trimmed
 }
 
 /** Walk up from `path` until a directory exists, bounded by `stopAt`. */
@@ -306,13 +372,12 @@ async function firstExistingDir(path, stopAt) {
 /**
  * Resolve the folder a Session's row should open.
  *
- * A Session that produced files opens the directory of its most recent
- * production — the user's mental model is "where the thing I just made lives",
- * not the workspace root. A Session that produced nothing opens its cwd, which
- * is exactly the previous behaviour.
+ * A Session that produced files opens the top-level directory it put most of
+ * them in — the folder this Session owns. A Session that produced nothing opens
+ * its cwd, which is exactly the previous behaviour.
  *
- * @returns the target directory, where it came from, and the cwd it was
- *   resolved against.
+ * @returns the target directory, why it was chosen, and the cwd it was resolved
+ *   against.
  */
 async function resolveSessionTargetDir(ctx, sessionId) {
   const cwd = await resolveSessionCwd(ctx, sessionId)
@@ -325,21 +390,40 @@ async function resolveSessionTargetDir(ctx, sessionId) {
     /* a cwd that no longer resolves still names a directory for display */
   }
 
-  const hints = await collectFileHints(ctx, sessionId, canonical)
-  if (hints.length === 0) {
-    return { path: cwd, cwd, display: toPosix(relative(canonical, canonical)) || '.', source: 'cwd' }
+  const collected = await collectProducedPaths(ctx, sessionId, canonical)
+  const picked = pickSessionDir(collected.paths, canonical, collected.createdAt)
+  if (picked === undefined) {
+    return { path: cwd, cwd, display: '.', source: 'cwd', files: 0, created: false }
   }
 
-  hints.sort((left, right) => right.seq - left.seq)
-  const chosen = hints[0]
-  const existing = await firstExistingDir(chosen.dir, canonical)
-  const target = existing ?? cwd
-  const rel = relative(canonical, existing ?? canonical)
-  return {
-    path: target,
-    cwd,
-    display: rel.length > 0 ? toPosix(rel) : '.',
-    source: existing === undefined ? 'cwd' : chosen.source,
+  // A vanished directory falls through to the next-best candidate, so one
+  // deleted project does not send the row back to the root. Only the exact
+  // candidate directory counts as a hit here: walking up from it would always
+  // succeed at the cwd and mask every later candidate.
+  const order = [picked, ...picked.ranked.filter((entry) => entry.dir !== picked.dir)]
+  for (const candidate of order) {
+    const exists = await isDirectory(candidate.dir)
+    if (!exists) continue
+    const rel = relative(canonical, candidate.dir)
+    return {
+      path: candidate.dir,
+      cwd,
+      display: rel.length > 0 ? toPosix(rel) : '.',
+      source: [...candidate.sources][0] ?? 'log',
+      files: candidate.count,
+      created: candidate.createdDuringSession === true,
+    }
+  }
+
+  return { path: cwd, cwd, display: '.', source: 'cwd', files: 0, created: false }
+}
+
+/** Whether `path` exists and is a directory. */
+async function isDirectory(path) {
+  try {
+    return (await stat(path)).isDirectory()
+  } catch {
+    return false
   }
 }
 
@@ -814,6 +898,8 @@ export function apply(ctx) {
             kind: 'session-dir',
             source: target === resolved.path ? resolved.source : 'cwd',
             cwd: resolved.cwd,
+            files: target === resolved.path ? resolved.files : 0,
+            created: target === resolved.path && resolved.created === true,
           })
           return
         }
